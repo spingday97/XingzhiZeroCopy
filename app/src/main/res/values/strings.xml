@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">星织 ZeroCopy</string>
+    <string name="xposed_description">斗鱼 11921577 星织独立零拷贝还原模块（单 Pass OES + 双 PBO 异步读标，自动回退 PixelCopy）</string>
+</resources>
