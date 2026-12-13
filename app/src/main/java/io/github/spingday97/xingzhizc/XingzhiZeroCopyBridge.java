@@ -4,6 +4,10 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.SurfaceTexture;
+import android.media.MediaCodec;
+import android.media.MediaCrypto;
+import android.media.MediaFormat;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
@@ -12,6 +16,7 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 
 import java.lang.ref.WeakReference;
+import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -23,9 +28,10 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedHelpers;
 
 /**
- * 零拷贝直连桥接器：
- * 拦截斗鱼目标直播间主播放器 SurfaceHolder.getSurface()，返回离屏 SurfaceTexture 代理 Surface；
- * 解码器输出帧零 CPU 拷贝直进单 Pass OES Shader，原样保持解码器原生分辨率（彻底消除竖屏缩放白条）。
+ * 零拷贝直连桥接器（v1.0.1 双路径接管）：
+ * 路径 A：拦截 SurfaceHolder.getSurface()（取消晚到的房间号门控，0ms 即时接管）；
+ * 路径 B：拦截 MediaCodec.configure / setOutputSurface / release（通吃硬解 SurfaceView 与 TextureView，自动去重防双包）；
+ * 解码器输出帧零 CPU 拷贝直进单 Pass OES Shader，原样保持解码器原生分辨率。
  */
 public final class XingzhiZeroCopyBridge {
     private static final String TAG = "XingzhiZC_Bridge";
@@ -52,12 +58,15 @@ public final class XingzhiZeroCopyBridge {
             return Boolean.FALSE;
         }
     };
-    private static final WeakHashMap<SurfaceView, BridgeInstance> sBridges = new WeakHashMap<>();
-    private static final WeakHashMap<SurfaceView, Boolean> sRejected = new WeakHashMap<>();
+
+    private static final WeakHashMap<SurfaceView, BridgeInstance> sSvBridges = new WeakHashMap<>();
+    private static final WeakHashMap<MediaCodec, BridgeInstance> sMcBridges = new WeakHashMap<>();
+    private static final Set<Surface> sProxySurfaces = Collections.newSetFromMap(new WeakHashMap<>());
 
     private static volatile WeakReference<FrameProvider> sProviderRef;
     private static volatile long sLastFrameAt = 0L;
     private static volatile int sFps = 0;
+    private static volatile String sDiagStatus = "idle";
 
     private XingzhiZeroCopyBridge() {}
 
@@ -75,8 +84,31 @@ public final class XingzhiZeroCopyBridge {
         return isActive() ? sFps : 0;
     }
 
+    public static String getDiagStatus() {
+        return isActive() ? "active" : sDiagStatus;
+    }
+
+    private static boolean isOurProxySurface(Surface s) {
+        if (s == null) return false;
+        synchronized (sProxySurfaces) {
+            return sProxySurfaces.contains(s);
+        }
+    }
+
+    private static void registerProxySurface(Surface s) {
+        if (s == null) return;
+        synchronized (sProxySurfaces) {
+            sProxySurfaces.add(s);
+        }
+    }
+
     public static void install() {
         if (!sInstalled.compareAndSet(false, true)) return;
+        installSurfaceViewHook();
+        installMediaCodecHook();
+    }
+
+    private static void installSurfaceViewHook() {
         try {
             XposedHelpers.findAndHookMethod(SurfaceView.class, "getHolder", new XC_MethodHook() {
                 @Override
@@ -87,9 +119,9 @@ public final class XingzhiZeroCopyBridge {
                     }
                 }
             });
-            Log.i(TAG, "XingzhiZeroCopyBridge installed");
+            Log.i(TAG, "SurfaceView.getHolder hooked");
         } catch (Throwable t) {
-            Log.w(TAG, "Failed to install XingzhiZeroCopyBridge", t);
+            Log.w(TAG, "Failed to hook SurfaceView.getHolder", t);
         }
     }
 
@@ -100,37 +132,37 @@ public final class XingzhiZeroCopyBridge {
                 protected void afterHookedMethod(MethodHookParam param) {
                     if (Boolean.TRUE.equals(sBypass.get())) return;
                     if (!XingzhiConfig.isZeroCopyEnabled()) return;
-                    if (!XingzhiHook.isInTargetRoom()) return;
 
                     Surface realSurface = (Surface) param.getResult();
-                    if (realSurface == null || !realSurface.isValid()) return;
+                    if (realSurface == null || !realSurface.isValid() || isOurProxySurface(realSurface)) return;
 
                     SurfaceView sv = resolveSurfaceView(param.thisObject);
                     if (sv == null || !isCandidateVideoSurfaceView(sv)) return;
 
-                    synchronized (sBridges) {
-                        if (Boolean.TRUE.equals(sRejected.get(sv))) return;
-                        BridgeInstance existing = sBridges.get(sv);
+                    Activity act = unwrapActivity(sv.getContext());
+                    if (!XingzhiHook.isTargetOrUnknownRoom(act)) return;
+
+                    synchronized (sSvBridges) {
+                        BridgeInstance existing = sSvBridges.get(sv);
                         if (existing != null) {
                             if (existing.matchesRealSurface(realSurface) && existing.isProxyValid()) {
                                 param.setResult(existing.proxySurface);
                                 return;
                             }
                             existing.release();
-                            sBridges.remove(sv);
+                            sSvBridges.remove(sv);
                         }
                     }
 
-                    BridgeInstance created = createBridge(sv, (SurfaceHolder) param.thisObject, realSurface);
+                    BridgeInstance created = createSurfaceViewBridge(sv, (SurfaceHolder) param.thisObject, realSurface);
                     if (created != null && created.isProxyValid()) {
-                        synchronized (sBridges) {
-                            sBridges.put(sv, created);
+                        synchronized (sSvBridges) {
+                            sSvBridges.put(sv, created);
                         }
+                        sDiagStatus = "sv_ok";
                         param.setResult(created.proxySurface);
                     } else {
-                        synchronized (sBridges) {
-                            sRejected.put(sv, Boolean.TRUE);
-                        }
+                        sDiagStatus = "sv_init_fail";
                     }
                 }
             });
@@ -138,6 +170,108 @@ public final class XingzhiZeroCopyBridge {
         } catch (Throwable t) {
             Log.w(TAG, "Failed to hook SurfaceHolder.getSurface", t);
         }
+    }
+
+    private static void installMediaCodecHook() {
+        try {
+            XposedHelpers.findAndHookMethod(
+                    MediaCodec.class,
+                    "configure",
+                    MediaFormat.class,
+                    Surface.class,
+                    MediaCrypto.class,
+                    int.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (!XingzhiConfig.isZeroCopyEnabled()) return;
+                            if (!XingzhiHook.isInTargetRoom() && !XingzhiHook.isInPlayerActivity()) return;
+
+                            MediaFormat fmt = (MediaFormat) param.args[0];
+                            Surface realSurface = (Surface) param.args[1];
+                            if (fmt == null || realSurface == null || !realSurface.isValid()) return;
+                            if (isOurProxySurface(realSurface)) return;
+
+                            String mime = fmt.getString(MediaFormat.KEY_MIME);
+                            if (mime == null || !mime.startsWith("video/")) return;
+                            int w = fmt.containsKey(MediaFormat.KEY_WIDTH) ? fmt.getInteger(MediaFormat.KEY_WIDTH) : 0;
+                            if (w > 0 && w < 320) return;
+
+                            MediaCodec codec = (MediaCodec) param.thisObject;
+                            BridgeInstance bridge = attachMediaCodecBridge(codec, realSurface);
+                            if (bridge != null && bridge.isProxyValid()) {
+                                param.args[1] = bridge.proxySurface;
+                                sDiagStatus = "mc_ok";
+                                Log.i(TAG, "MediaCodec.configure intercepted (" + mime + " " + w + "px)");
+                            } else {
+                                sDiagStatus = "mc_init_fail";
+                            }
+                        }
+                    }
+            );
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                XposedHelpers.findAndHookMethod(
+                        MediaCodec.class,
+                        "setOutputSurface",
+                        Surface.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                if (!XingzhiConfig.isZeroCopyEnabled()) return;
+                                if (!XingzhiHook.isInTargetRoom() && !XingzhiHook.isInPlayerActivity()) return;
+
+                                Surface realSurface = (Surface) param.args[0];
+                                if (realSurface == null || !realSurface.isValid() || isOurProxySurface(realSurface)) return;
+
+                                MediaCodec codec = (MediaCodec) param.thisObject;
+                                BridgeInstance bridge = attachMediaCodecBridge(codec, realSurface);
+                                if (bridge != null && bridge.isProxyValid()) {
+                                    param.args[0] = bridge.proxySurface;
+                                    sDiagStatus = "mc_swap_ok";
+                                }
+                            }
+                        }
+                );
+            }
+
+            XposedHelpers.findAndHookMethod(MediaCodec.class, "release", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    MediaCodec codec = (MediaCodec) param.thisObject;
+                    BridgeInstance old;
+                    synchronized (sMcBridges) {
+                        old = sMcBridges.remove(codec);
+                    }
+                    if (old != null) old.release();
+                }
+            });
+            Log.i(TAG, "MediaCodec hooks installed");
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to install MediaCodec hooks", t);
+        }
+    }
+
+    private static BridgeInstance attachMediaCodecBridge(MediaCodec codec, Surface realSurface) {
+        synchronized (sMcBridges) {
+            BridgeInstance existing = sMcBridges.get(codec);
+            if (existing != null) {
+                if (existing.matchesRealSurface(realSurface) && existing.isProxyValid()) {
+                    return existing;
+                }
+                existing.release();
+                sMcBridges.remove(codec);
+            }
+        }
+        BridgeInstance created = new BridgeInstance(null, realSurface);
+        if (!created.start()) {
+            created.release();
+            return null;
+        }
+        synchronized (sMcBridges) {
+            sMcBridges.put(codec, created);
+        }
+        return created;
     }
 
     private static SurfaceView resolveSurfaceView(Object holder) {
@@ -174,7 +308,7 @@ public final class XingzhiZeroCopyBridge {
         return (cur instanceof Activity) ? (Activity) cur : null;
     }
 
-    private static BridgeInstance createBridge(final SurfaceView sv, final SurfaceHolder holder, final Surface realSurface) {
+    private static BridgeInstance createSurfaceViewBridge(final SurfaceView sv, final SurfaceHolder holder, final Surface realSurface) {
         final BridgeInstance inst = new BridgeInstance(sv, realSurface);
         if (!inst.start()) {
             inst.release();
@@ -212,11 +346,11 @@ public final class XingzhiZeroCopyBridge {
 
             @Override
             public void surfaceDestroyed(SurfaceHolder holder) {
-                SurfaceView sv = svRef.get();
+                SurfaceView sv = svRef != null ? svRef.get() : null;
                 if (sv != null) {
-                    synchronized (sBridges) {
-                        if (sBridges.get(sv) == BridgeInstance.this) {
-                            sBridges.remove(sv);
+                    synchronized (sSvBridges) {
+                        if (sSvBridges.get(sv) == BridgeInstance.this) {
+                            sSvBridges.remove(sv);
                         }
                     }
                 }
@@ -225,7 +359,7 @@ public final class XingzhiZeroCopyBridge {
         };
 
         BridgeInstance(SurfaceView sv, Surface realSurface) {
-            this.svRef = new WeakReference<>(sv);
+            this.svRef = sv != null ? new WeakReference<>(sv) : null;
             this.realSurfaceRef = new WeakReference<>(realSurface);
             this.glThread = new HandlerThread("XingzhiZeroCopyGL");
             this.glThread.start();
@@ -253,8 +387,10 @@ public final class XingzhiZeroCopyBridge {
 
                     SurfaceTexture st = new SurfaceTexture(oesId);
                     st.setOnFrameAvailableListener(surfaceTexture -> onFrame(), glHandler);
+                    Surface ps = new Surface(st);
+                    registerProxySurface(ps);
                     inputSt = st;
-                    proxySurface = new Surface(st);
+                    proxySurface = ps;
                     ok.set(true);
                     Log.i(TAG, "True Zero-Copy bridge started (single-pass OES + dual-PBO)");
                 } catch (Throwable t) {
@@ -264,7 +400,7 @@ public final class XingzhiZeroCopyBridge {
                 }
             });
             try {
-                latch.await(250, TimeUnit.MILLISECONDS);
+                latch.await(1500, TimeUnit.MILLISECONDS);
             } catch (InterruptedException ignored) {}
             return ok.get();
         }

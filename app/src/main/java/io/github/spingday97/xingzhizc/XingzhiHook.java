@@ -11,6 +11,7 @@ import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
@@ -88,7 +89,20 @@ public class XingzhiHook {
 
     private static Session sSession;
     private static volatile boolean sInTargetRoom = false;
+    private static volatile boolean sInPlayerActivity = false;
     public static boolean isInTargetRoom() { return sInTargetRoom; }
+    public static boolean isInPlayerActivity() { return sInPlayerActivity; }
+    public static boolean isTargetOrUnknownRoom(Activity act) {
+        if (sInTargetRoom) return true;
+        if (act == null) return sInPlayerActivity;
+        String rid = resolveGlobalRoomId(act);
+        if (TextUtils.isEmpty(rid)) return isPlayerActivity(act);
+        if (TARGET_RID.equals(rid)) {
+            sInTargetRoom = true;
+            return true;
+        }
+        return false;
+    }
     private static volatile long sPreferOriginUntil = 0L;
     private static volatile long sFailoverUntil = 0L;
 
@@ -128,11 +142,25 @@ public class XingzhiHook {
         }
 
         try {
+            XposedHelpers.findAndHookMethod(Activity.class, "onCreate", Bundle.class, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Activity act = (Activity) param.thisObject;
+                    if (!isPlayerActivity(act)) return;
+                    sInPlayerActivity = true;
+                    String rid = resolveGlobalRoomId(act);
+                    if (TARGET_RID.equals(rid)) {
+                        sInTargetRoom = true;
+                    }
+                }
+            });
+
             XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                                        Activity act = (Activity) param.thisObject;
+                    Activity act = (Activity) param.thisObject;
                     if (!isPlayerActivity(act)) return;
+                    sInPlayerActivity = true;
                     if (sSession != null && sSession.isFor(act)) {
                         sSession.resumeCapture();
                     }
@@ -177,6 +205,9 @@ public class XingzhiHook {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     Activity act = (Activity) param.thisObject;
+                    if (isPlayerActivity(act)) {
+                        sInPlayerActivity = false;
+                    }
                     if (sSession != null && sSession.isFor(act)) {
                         sSession.detach();
                         sSession = null;
@@ -1578,7 +1609,8 @@ public class XingzhiHook {
                     final String sizeStr = info.width + " × " + info.height;
                     final boolean zcOn = XingzhiZeroCopyBridge.isActive();
                     final int liveFps = zcOn ? XingzhiZeroCopyBridge.getFps() : pcFps;
-                    final String wantTitle = (zcOn ? "零拷贝" : "PC回退") + (liveFps > 0 ? " " + liveFps + "fps" : "");
+                    final String zcTag = zcOn ? "零拷贝" : ("PC回退(" + XingzhiZeroCopyBridge.getDiagStatus() + ")");
+                    final String wantTitle = zcTag + (liveFps > 0 ? " " + liveFps + "fps" : "");
                     if (!uiRestoredVisible || !active || !wantTitle.equals(lastUiTitle) || !sizeStr.equals(lastSize) || gapMasked) {
                         sMain.post(() -> {
                             if (detached || overlayView == null) return;

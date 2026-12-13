@@ -12,7 +12,6 @@ import android.view.Surface;
 
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -21,9 +20,9 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 真零拷贝 OpenGL ES 3.0 渲染器：
- * 1. 单 Pass 直接采样 samplerExternalOES（经 SurfaceTexture stMatrix 自动裁掉硬解 padding），零离屏全屏拷贝、零双画。
- * 2. 双 PBO（GL_PIXEL_PACK_BUFFER）异步回读 80x1 同步条（320 字节），彻底消除 glReadPixels 管线阻塞。
+ * 真零拷贝 OpenGL ES 3.0 渲染器（v1.0.1 高帧率精简 Shader 版）：
+ * 1. 单 Pass 直接采样 samplerExternalOES（2-指令仿射 UV 映射，内部 1 tap，接缝最多 2~4 tap），零离屏拷贝。
+ * 2. 双 PBO（GL_PIXEL_PACK_BUFFER）异步回读 80x1 同步条（320 字节），零 GPU 管线阻塞。
  * 3. 瞬断保帧（700ms 内保持最后有效映射表），绝不把未还原加密画面推上屏。
  */
 public final class XingzhiZeroCopyRenderer {
@@ -47,7 +46,7 @@ public final class XingzhiZeroCopyRenderer {
             + "out vec4 pixel;\n"
             + "vec3 sampleOesTop(vec2 topUv){\n"
             + "  vec2 glUv=vec2(clamp(topUv.x,0.,1.),1.-clamp(topUv.y,0.,1.));\n"
-            + "  vec2 st=(uStMatrix*vec4(glUv,0.,1.)).xy;\n"
+            + "  vec2 st=uStMatrix[0].xy*glUv.x+uStMatrix[1].xy*glUv.y+uStMatrix[3].xy;\n"
             + "  return texture(oesFrame,st).rgb;\n"
             + "}\n"
             + "void main(){\n"
@@ -58,7 +57,7 @@ public final class XingzhiZeroCopyRenderer {
             + "  pixel=vec4(s/9.,1.);\n"
             + "}\n";
 
-    // 单 Pass 直出屏幕：crop 外直通原画，crop 内硬件 GL_LINEAR 零拷贝实时还原
+    // 高帧率单 Pass 直出屏幕：内部 1 tap，接缝轻量 2~4 tap（砍掉 10-tap 冗余采样，满帧 60fps 跑 2K 屏）
     private static final String SINGLE_PASS_OES =
             "#version 300 es\n"
             + "#extension GL_OES_EGL_image_external_essl3 : require\n"
@@ -93,10 +92,10 @@ public final class XingzhiZeroCopyRenderer {
             + "}\n"
             + "vec3 sampleOesTop(vec2 topUv){\n"
             + "  vec2 glUv=vec2(clamp(topUv.x,0.,1.),1.-clamp(topUv.y,0.,1.));\n"
-            + "  vec2 st=(uStMatrix*vec4(glUv,0.,1.)).xy;\n"
+            + "  vec2 st=uStMatrix[0].xy*glUv.x+uStMatrix[1].xy*glUv.y+uStMatrix[3].xy;\n"
             + "  return texture(oesFrame,st).rgb;\n"
             + "}\n"
-            + "vec3 restoreTile(vec2 block,vec2 q,vec2 tileUv,float guardPx,bool filterEdge){\n"
+            + "vec3 restoreTile(vec2 block,vec2 q,vec2 tileUv,float guardPx){\n"
             + "  ivec4 m=cell(block);\n"
             + "  if((m.b&4)!=0) q.y=1.-q.y;\n"
             + "  if((m.b&2)!=0) q.x=1.-q.x;\n"
@@ -106,16 +105,7 @@ public final class XingzhiZeroCopyRenderer {
             + "  vec2 atTop=baseTop+clamp(q*tileUv,guardUv,tileUv-guardUv);\n"
             + "  int k=m.a%6;\n"
             + "  int inv=m.a+(k==1?1:(k==2?-1:0));\n"
-            + "  vec3 c=permute(sampleOesTop(atTop),inv);\n"
-            + "  if(filterEdge&&uAdjust.z>0.){\n"
-            + "    vec2 deepUv=min(vec2(guardPx+1.5)/uSrcSize,tileUv*0.44);\n"
-            + "    vec2 innerTop=baseTop+clamp(q*tileUv,deepUv,tileUv-deepUv);\n"
-            + "    vec3 inner=permute(sampleOesTop(innerTop),inv);\n"
-            + "    float flatRegion=1.-smoothstep(.018,.075,contrast(c,inner));\n"
-            + "    float dark=1.-smoothstep(.12,.55,dot(c,luma));\n"
-            + "    c=mix(c,inner,flatRegion*uAdjust.z*(.35+.4*dark));\n"
-            + "  }\n"
-            + "  return c;\n"
+            + "  return permute(sampleOesTop(atTop),inv);\n"
             + "}\n"
             + "void main(){\n"
             + "  vec2 glScreen=gl_FragCoord.xy/uSize;\n"
@@ -134,45 +124,31 @@ public final class XingzhiZeroCopyRenderer {
             + "  vec2 d=min(q,1.-q)*tilePx;\n"
             + "  float gap=min(d.x,d.y);\n"
             + "  float extra=smoothstep(.6,1.,uAdjust.y);\n"
-            + "  float g=min(2.2+extra*.6,0.24*min(tilePx.x,tilePx.y));\n"
+            + "  float g=min(1.8+extra*.5,0.22*min(tilePx.x,tilePx.y));\n"
             + "  if(gap>=g||max(uAdjust.y,uAdjust.z)==0.){\n"
-            + "    pixel=vec4(restoreTile(block,q,tileUv,0.55,false),1.);\n"
+            + "    pixel=vec4(restoreTile(block,q,tileUv,0.55),1.);\n"
             + "    return;\n"
             + "  }\n"
-            + "  vec3 inside=restoreTile(block,q,tileUv,g,true);\n"
+            + "  vec3 inside=restoreTile(block,q,tileUv,g);\n"
             + "  vec3 c=inside;\n"
             + "  vec2 adj=clamp(block+sign(q-0.5),vec2(0.),grid-1.);\n"
             + "  vec2 t=min(vec2(1.),d/g);\n"
             + "  vec2 blend=0.5*(1.-t*t*t*t*(4.-3.*t))*abs(adj-block);\n"
             + "  float delta=0.;\n"
             + "  if(blend.x>0.){\n"
-            + "    vec3 right=restoreTile(vec2(adj.x,block.y),vec2(1.-q.x,q.y),tileUv,g,true);\n"
+            + "    vec3 right=restoreTile(vec2(adj.x,block.y),vec2(1.-q.x,q.y),tileUv,g);\n"
             + "    delta=contrast(inside,right);\n"
             + "    c=mix(c,right,blend.x);\n"
             + "  }\n"
             + "  if(blend.y>0.){\n"
-            + "    vec3 row=restoreTile(vec2(block.x,adj.y),vec2(q.x,1.-q.y),tileUv,g,true);\n"
+            + "    vec3 row=restoreTile(vec2(block.x,adj.y),vec2(q.x,1.-q.y),tileUv,g);\n"
             + "    delta=max(delta,contrast(inside,row));\n"
-            + "    if(blend.x>0.)row=mix(row,restoreTile(adj,1.-q,tileUv,g,true),blend.x);\n"
             + "    c=mix(c,row,blend.y);\n"
             + "  }\n"
-            + "  float seamGuard=mix(min(g,1.5),min(g,0.85),smoothstep(.04,.14,delta));\n"
-            + "  vec3 nearEdge=restoreTile(block,q,tileUv,seamGuard,false);\n"
-            + "  vec3 diff=nearEdge-c;\n"
-            + "  float dy=dot(diff,luma);\n"
-            + "  float flatSeam=1.-smoothstep(.03,.10,delta);\n"
-            + "  float extremeLuma=max(1.-smoothstep(.08,.22,dot(c,luma)),smoothstep(.78,.92,dot(c,luma)));\n"
-            + "  float flatSuppress=flatSeam*extremeLuma;\n"
-            + "  float edgeSpike=smoothstep(.22,.33,abs(dy))*(1.-flatSuppress);\n"
-            + "  float stroke=max(smoothstep(.075,.18,delta),edgeSpike);\n"
-            + "  float tint=uAdjust.z*(1.-smoothstep(.04,.16,delta))*smoothstep(.02,.12,peak(abs(diff-dy)));\n"
-            + "  nearEdge-=tint*(diff-dy);\n"
-            + "  c=mix(c,nearEdge,stroke*(uPreserve>0. ? .96 : .78)*(1.-extra*.22));\n"
-            + "  if(uAdjust.y<.6){\n"
-            + "    vec3 raw=restoreTile(block,q,tileUv,0.55,false);\n"
-            + "    float denoise=uAdjust.z*(1.-smoothstep(.03,.12,delta));\n"
-            + "    float keepClean=max(mix(denoise,1.,uAdjust.y/.6),flatSuppress);\n"
-            + "    c=mix(raw,c,keepClean);\n"
+            + "  float stroke=smoothstep(.08,.20,delta);\n"
+            + "  if(stroke>0.01){\n"
+            + "    vec3 nearEdge=restoreTile(block,q,tileUv,0.75);\n"
+            + "    c=mix(c,nearEdge,stroke*(uPreserve>0. ? .92 : .72)*(1.-extra*.22));\n"
             + "  }\n"
             + "  pixel=vec4(c,1.);\n"
             + "}\n";
@@ -262,7 +238,6 @@ public final class XingzhiZeroCopyRenderer {
             uDispPreserve = GLES30.glGetUniformLocation(displayProg, "uPreserve");
             uDispAdjust = GLES30.glGetUniformLocation(displayProg, "uAdjust");
 
-            // External OES texture with hardware GL_LINEAR
             int[] tex = new int[3];
             GLES30.glGenTextures(3, tex, 0);
             oesTex = tex[0];
@@ -295,7 +270,6 @@ public final class XingzhiZeroCopyRenderer {
             GLES30.glGenFramebuffers(1, fbos, 0);
             fbo = fbos[0];
 
-            // Dual PBO for zero-stall 80x1 marker readback
             GLES30.glGenBuffers(2, pboIds, 0);
             for (int i = 0; i < 2; i++) {
                 GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[i]);
@@ -349,7 +323,6 @@ public final class XingzhiZeroCopyRenderer {
                 return null;
             }
 
-            // 1. Async dual-PBO 80x1 marker readback (0ms GPU stall)
             boolean hasMarkerBytes = sampleMarkerAsyncPbo(stMatrix, cropX, cropY, cropW, cropH);
 
             String useId = null;
@@ -379,7 +352,6 @@ public final class XingzhiZeroCopyRenderer {
                         result = new XingzhiRenderer.DrawResult(null, useId, outW, outH, false, probe.copies);
                     }
                 } else {
-                    // Hold last good table up to 700ms to prevent single-frame flashes
                     if (lastGoodId != null && (now - lastGoodAt) < 700L && tables.containsKey(lastGoodId)) {
                         useId = lastGoodId;
                         useFine = lastGoodFine;
@@ -415,7 +387,6 @@ public final class XingzhiZeroCopyRenderer {
                 }
             }
 
-            // 2. Single-pass direct OES render straight to real SurfaceView
             renderSinglePass(stMatrix, surfW, surfH, cropX, cropY, cropW, cropH, canRestore, detailMode);
             EGL14.eglSwapBuffers(eglDisplay, eglSurface);
             return result;
@@ -437,7 +408,6 @@ public final class XingzhiZeroCopyRenderer {
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex);
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3);
 
-        // Async DMA pack into current PBO (returns immediately, zero GPU stall)
         GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[pboWriteIdx]);
         GLES30.glReadPixels(0, 0, 80, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0);
 
@@ -468,7 +438,6 @@ public final class XingzhiZeroCopyRenderer {
         GLES30.glUseProgram(displayProg);
         GLES30.glUniformMatrix4fv(uDispSt, 1, false, stMatrix, 0);
         GLES30.glUniform2f(uDispSize, surfW, surfH);
-        // Native stream reference dimensions for guard pixel margin (1920x1080 standard stream)
         GLES30.glUniform2f(uDispSrcSize, Math.max(surfW, 1920f), Math.max(surfH, 1080f));
         GLES30.glUniform4f(uDispArea, cx, cy, cw, ch);
         GLES30.glUniform1f(uDispActive, active ? 1f : 0f);
