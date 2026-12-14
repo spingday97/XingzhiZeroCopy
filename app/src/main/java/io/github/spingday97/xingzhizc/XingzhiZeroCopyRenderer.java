@@ -465,61 +465,13 @@ public final class XingzhiZeroCopyRenderer {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex);
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3);
-        if (pboFallbackSync || lastGoodId == null) {
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
-            markerBuf.position(0);
-            GLES30.glReadPixels(0, 0, 80, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, markerBuf);
-            markerBuf.position(0);
-            markerBuf.get(rowBytes);
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
-            return true;
-        }
-        boolean readReady = false;
-        for (int tries = 0; tries < 2; tries++) {
-        if (pboFences[pboReadIdx] == 0L) break;
-            int st = GLES30.glClientWaitSync(pboFences[pboReadIdx], 0, 0L);
-            if (st == GLES30.GL_ALREADY_SIGNALED || st == GLES30.GL_CONDITION_SATISFIED) {
-                GLES30.glDeleteSync(pboFences[pboReadIdx]);
-                pboFences[pboReadIdx] = 0L;
-                pboQueuedAt[pboReadIdx] = 0L;
-                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[pboReadIdx]);
-                Buffer mapped = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, 80 * 4, GLES30.GL_MAP_READ_BIT);
-                if (mapped instanceof ByteBuffer) {
-                    ByteBuffer bb = (ByteBuffer) mapped;
-                    bb.position(0);
-                    bb.get(rowBytes);
-                    readReady = true;
-                } else {
-                    pboFallbackSync = true;
-                }
-                GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER);
-                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
-                pboReadIdx = 1 - pboReadIdx;
-                if (pboFallbackSync) break;
-            } else if (st == GLES30.GL_WAIT_FAILED || (now - pboQueuedAt[pboReadIdx]) > 500L) {
-                clearPboFences();
-                pboFallbackSync = true;
-                break;
-            } else {
-                break;
-            }
-        }
-        if (!pboFallbackSync && pboFences[pboWriteIdx] == 0L) {
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[pboWriteIdx]);
-            GLES30.glReadPixels(0, 0, 80, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0);
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
-            long fence = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-            if (fence != 0L) {
-                pboFences[pboWriteIdx] = fence;
-                pboQueuedAt[pboWriteIdx] = now;
-                pboWriteIdx = 1 - pboWriteIdx;
-                GLES30.glFlush();
-            } else {
-                pboFallbackSync = true;
-            }
-        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
+        markerBuf.position(0);
+        GLES30.glReadPixels(0, 0, 80, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, markerBuf);
+        markerBuf.position(0);
+        markerBuf.get(rowBytes);
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
-        return readReady;
+        return true;
     }
 
     private void renderSinglePass(float[] stMatrix, int surfW, int surfH, int refW, int refH,
