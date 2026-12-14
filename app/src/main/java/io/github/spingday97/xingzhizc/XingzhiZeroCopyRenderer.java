@@ -108,7 +108,7 @@ public final class XingzhiZeroCopyRenderer {
             + "  int inv=m.a+(k==1?1:(k==2?-1:0));\n"
             + "  vec3 c=permute(sampleOesTop(atTop),inv);\n"
             + "  if(filterEdge&&uAdjust.z>0.){\n"
-            + "    vec2 deepUv=min(vec2(guardPx+1.5)/uSrcSize,tileUv*0.40);\n"
+            + "    vec2 deepUv=min(vec2(guardPx+1.6)/uSrcSize,tileUv*0.40);\n"
             + "    vec3 inner=permute(sampleOesTop(baseTop+clamp(q*tileUv,deepUv,tileUv-deepUv)),inv);\n"
             + "    float flatRegion=1.-smoothstep(.018,.075,contrast(c,inner));\n"
             + "    float dark=1.-smoothstep(.12,.55,dot(c,luma));\n"
@@ -151,7 +151,7 @@ public final class XingzhiZeroCopyRenderer {
             + "  vec2 d=min(q,1.-q)*tilePx;\n"
             + "  float gap=min(d.x,d.y);\n"
             + "  float extra=smoothstep(.6,1.,uAdjust.y);\n"
-            + "  float g=min(1.8+extra*.5,0.22*min(tilePx.x,tilePx.y));\n"
+            + "  float g=min(2.5+extra*.65,0.24*min(tilePx.x,tilePx.y));\n"
             + "  if(gap>=g||max(uAdjust.y,uAdjust.z)==0.){\n"
             + "    vec3 c=restoreTile(block,q,tileUv,0.55,false);\n"
             + "    if(uAdjust.x>0.&&gap>max(2.5,g)) c=sharpenTile(block,q,tileUv,c);\n"
@@ -172,15 +172,16 @@ public final class XingzhiZeroCopyRenderer {
             + "  if(blend.y>0.){\n"
             + "    vec3 row=restoreTile(vec2(block.x,adj.y),vec2(q.x,1.-q.y),tileUv,g,true);\n"
             + "    delta=max(delta,contrast(inside,row));\n"
+            + "    if(blend.x>0.) row=mix(row,restoreTile(adj,1.-q,tileUv,g,true),blend.x);\n"
             + "    c=mix(c,row,blend.y);\n"
             + "  }\n"
-            + "  vec3 nearEdge=restoreTile(block,q,tileUv,0.75,false);\n"
+            + "  vec3 nearEdge=restoreTile(block,q,tileUv,min(g,1.05),false);\n"
             + "  vec3 diff=nearEdge-c;\n"
             + "  float dy=dot(diff,luma);\n"
-            + "  float stroke=max(smoothstep(.08,.20,delta),smoothstep(.23,.34,abs(dy)));\n"
+            + "  float stroke=max(smoothstep(.075,.18,delta),smoothstep(.23,.34,abs(dy)));\n"
             + "  float tint=uAdjust.z*(1.-smoothstep(.04,.16,delta))*smoothstep(.02,.12,peak(abs(diff-dy)));\n"
             + "  nearEdge-=tint*(diff-dy);\n"
-            + "  c=mix(c,nearEdge,stroke*(uPreserve>0. ? .92 : .72)*(1.-extra*.22));\n"
+            + "  c=mix(c,nearEdge,stroke*(uPreserve>0. ? .96 : .78)*(1.-extra*.22));\n"
             + "  pixel=vec4(c,1.);\n"
             + "}\n";
 
@@ -352,8 +353,8 @@ public final class XingzhiZeroCopyRenderer {
             EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_HEIGHT, dims, 1);
             int surfW = Math.max(1, dims[0]);
             int surfH = Math.max(1, dims[1]);
-            int refW = Math.max(320, srcW > 0 ? srcW : surfW);
-            int refH = Math.max(180, srcH > 0 ? srcH : surfH);
+            int refW = Math.min(1920, Math.max(320, srcW > 0 ? srcW : surfW));
+            int refH = Math.min(1080, Math.max(180, srcH > 0 ? srcH : surfH));
 
             if (!restoreActive || tables == null || wantIds == null || cropW <= 0.05f || cropH <= 0.05f) {
                 clearPboFences();
@@ -395,7 +396,7 @@ public final class XingzhiZeroCopyRenderer {
                         result = new XingzhiRenderer.DrawResult(null, useId, outW, outH, false, probe.copies);
                     }
                 } else {
-                    if (lastGoodId != null && (now - lastGoodAt) < 700L && tables.containsKey(lastGoodId)) {
+                    if (!"missing".equals(probe.issue) && lastGoodId != null && (now - lastGoodAt) < 700L && tables.containsKey(lastGoodId)) {
                         useId = lastGoodId;
                         useFine = lastGoodFine;
                     } else {
