@@ -4,10 +4,6 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.SurfaceTexture;
-import android.media.MediaCodec;
-import android.media.MediaCrypto;
-import android.media.MediaFormat;
-import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
@@ -60,7 +56,6 @@ public final class XingzhiZeroCopyBridge {
     };
 
     private static final WeakHashMap<SurfaceView, BridgeInstance> sSvBridges = new WeakHashMap<>();
-    private static final WeakHashMap<MediaCodec, BridgeInstance> sMcBridges = new WeakHashMap<>();
     private static final Set<Surface> sProxySurfaces = Collections.newSetFromMap(new WeakHashMap<>());
 
     private static volatile WeakReference<FrameProvider> sProviderRef;
@@ -169,108 +164,6 @@ public final class XingzhiZeroCopyBridge {
         } catch (Throwable t) {
             Log.w(TAG, "Failed to hook SurfaceHolder.getSurface", t);
         }
-    }
-
-    private static void installMediaCodecHook() {
-        try {
-            XposedHelpers.findAndHookMethod(
-                    MediaCodec.class,
-                    "configure",
-                    MediaFormat.class,
-                    Surface.class,
-                    MediaCrypto.class,
-                    int.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            if (!XingzhiConfig.isZeroCopyEnabled()) return;
-                            if (!XingzhiHook.isInTargetRoom() && !XingzhiHook.isInPlayerActivity()) return;
-
-                            MediaFormat fmt = (MediaFormat) param.args[0];
-                            Surface realSurface = (Surface) param.args[1];
-                            if (fmt == null || realSurface == null || !realSurface.isValid()) return;
-                            if (isOurProxySurface(realSurface)) return;
-
-                            String mime = fmt.getString(MediaFormat.KEY_MIME);
-                            if (mime == null || !mime.startsWith("video/")) return;
-                            int w = fmt.containsKey(MediaFormat.KEY_WIDTH) ? fmt.getInteger(MediaFormat.KEY_WIDTH) : 0;
-                            if (w > 0 && w < 320) return;
-
-                            MediaCodec codec = (MediaCodec) param.thisObject;
-                            BridgeInstance bridge = attachMediaCodecBridge(codec, realSurface);
-                            if (bridge != null && bridge.isProxyValid()) {
-                                param.args[1] = bridge.proxySurface;
-                                sDiagStatus = "mc_ok";
-                                Log.i(TAG, "MediaCodec.configure intercepted (" + mime + " " + w + "px)");
-                            } else {
-                                sDiagStatus = "mc_init_fail";
-                            }
-                        }
-                    }
-            );
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                XposedHelpers.findAndHookMethod(
-                        MediaCodec.class,
-                        "setOutputSurface",
-                        Surface.class,
-                        new XC_MethodHook() {
-                            @Override
-                            protected void beforeHookedMethod(MethodHookParam param) {
-                                if (!XingzhiConfig.isZeroCopyEnabled()) return;
-                                if (!XingzhiHook.isInTargetRoom() && !XingzhiHook.isInPlayerActivity()) return;
-
-                                Surface realSurface = (Surface) param.args[0];
-                                if (realSurface == null || !realSurface.isValid() || isOurProxySurface(realSurface)) return;
-
-                                MediaCodec codec = (MediaCodec) param.thisObject;
-                                BridgeInstance bridge = attachMediaCodecBridge(codec, realSurface);
-                                if (bridge != null && bridge.isProxyValid()) {
-                                    param.args[0] = bridge.proxySurface;
-                                    sDiagStatus = "mc_swap_ok";
-                                }
-                            }
-                        }
-                );
-            }
-
-            XposedHelpers.findAndHookMethod(MediaCodec.class, "release", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    MediaCodec codec = (MediaCodec) param.thisObject;
-                    BridgeInstance old;
-                    synchronized (sMcBridges) {
-                        old = sMcBridges.remove(codec);
-                    }
-                    if (old != null) old.release();
-                }
-            });
-            Log.i(TAG, "MediaCodec hooks installed");
-        } catch (Throwable t) {
-            Log.w(TAG, "Failed to install MediaCodec hooks", t);
-        }
-    }
-
-    private static BridgeInstance attachMediaCodecBridge(MediaCodec codec, Surface realSurface) {
-        synchronized (sMcBridges) {
-            BridgeInstance existing = sMcBridges.get(codec);
-            if (existing != null) {
-                if (existing.matchesRealSurface(realSurface) && existing.isProxyValid()) {
-                    return existing;
-                }
-                existing.release();
-                sMcBridges.remove(codec);
-            }
-        }
-        BridgeInstance created = new BridgeInstance(null, realSurface, 1920, 1080);
-        if (!created.start()) {
-            created.release();
-            return null;
-        }
-        synchronized (sMcBridges) {
-            sMcBridges.put(codec, created);
-        }
-        return created;
     }
 
     private static SurfaceView resolveSurfaceView(Object holder) {
@@ -469,7 +362,8 @@ public final class XingzhiZeroCopyBridge {
                         restoreActive ? provider.getWantIds() : null,
                         restoreActive ? provider.getDetailMode() : 1,
                         restoreActive ? provider.getRegions() : null,
-                        restoreActive ? provider.getSessionKey() : null
+                        restoreActive ? provider.getSessionKey() : null,
+                        XingzhiConfig.isEnhanceEnabled()
                 );
                 if (restoreActive && res != null) {
                     provider.onZeroCopyDrawResult(res);
