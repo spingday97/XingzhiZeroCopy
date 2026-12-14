@@ -105,7 +105,6 @@ public final class XingzhiZeroCopyBridge {
     public static void install() {
         if (!sInstalled.compareAndSet(false, true)) return;
         installSurfaceViewHook();
-        installMediaCodecHook();
     }
 
     private static void installSurfaceViewHook() {
@@ -263,7 +262,7 @@ public final class XingzhiZeroCopyBridge {
                 sMcBridges.remove(codec);
             }
         }
-        BridgeInstance created = new BridgeInstance(null, realSurface);
+        BridgeInstance created = new BridgeInstance(null, realSurface, 1920, 1080);
         if (!created.start()) {
             created.release();
             return null;
@@ -308,8 +307,25 @@ public final class XingzhiZeroCopyBridge {
         return (cur instanceof Activity) ? (Activity) cur : null;
     }
 
+    private static int[] computeBufferSize(int rawW, int rawH) {
+        int w = rawW >= 320 ? rawW : 1920;
+        int h = rawH >= 180 ? rawH : 1080;
+        if (h > 1080) {
+            w = Math.max(320, Math.round(w * 1080f / h));
+            h = 1080;
+        }
+        if (w > 2560) {
+            h = Math.max(180, Math.round(h * 2560f / w));
+            w = 2560;
+        }
+        w = (w + 1) & ~1;
+        h = (h + 1) & ~1;
+        return new int[]{w, h};
+    }
+
     private static BridgeInstance createSurfaceViewBridge(final SurfaceView sv, final SurfaceHolder holder, final Surface realSurface) {
-        final BridgeInstance inst = new BridgeInstance(sv, realSurface);
+        int[] dims = computeBufferSize(sv.getWidth(), sv.getHeight());
+        final BridgeInstance inst = new BridgeInstance(sv, realSurface, dims[0], dims[1]);
         if (!inst.start()) {
             inst.release();
             return null;
@@ -331,6 +347,8 @@ public final class XingzhiZeroCopyBridge {
         private final Handler glHandler;
         private final XingzhiZeroCopyRenderer renderer = new XingzhiZeroCopyRenderer();
         private final float[] stMatrix = new float[16];
+        private volatile int bufW;
+        private volatile int bufH;
         private volatile SurfaceTexture inputSt;
         private volatile Surface proxySurface;
         private volatile boolean released = false;
@@ -342,7 +360,19 @@ public final class XingzhiZeroCopyBridge {
             public void surfaceCreated(SurfaceHolder holder) {}
 
             @Override
-            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+                if (released || width < 320 || height < 180) return;
+                final int[] dims = computeBufferSize(width, height);
+                if (dims[0] == bufW && dims[1] == bufH) return;
+                bufW = dims[0];
+                bufH = dims[1];
+                glHandler.post(() -> {
+                    SurfaceTexture st = inputSt;
+                    if (!released && st != null) {
+                        try { st.setDefaultBufferSize(dims[0], dims[1]); } catch (Throwable ignored) {}
+                    }
+                });
+            }
 
             @Override
             public void surfaceDestroyed(SurfaceHolder holder) {
@@ -358,7 +388,9 @@ public final class XingzhiZeroCopyBridge {
             }
         };
 
-        BridgeInstance(SurfaceView sv, Surface realSurface) {
+        BridgeInstance(SurfaceView sv, Surface realSurface, int initW, int initH) {
+            this.bufW = initW;
+            this.bufH = initH;
             this.svRef = sv != null ? new WeakReference<>(sv) : null;
             this.realSurfaceRef = new WeakReference<>(realSurface);
             this.glThread = new HandlerThread("XingzhiZeroCopyGL");
@@ -386,6 +418,7 @@ public final class XingzhiZeroCopyBridge {
                     if (oesId == 0) return;
 
                     SurfaceTexture st = new SurfaceTexture(oesId);
+                    st.setDefaultBufferSize(bufW, bufH);
                     st.setOnFrameAvailableListener(surfaceTexture -> onFrame(), glHandler);
                     Surface ps = new Surface(st);
                     registerProxySurface(ps);
@@ -426,6 +459,7 @@ public final class XingzhiZeroCopyBridge {
                 boolean restoreActive = provider != null && provider.isRestoreActive();
                 XingzhiRenderer.DrawResult res = renderer.drawFrame(
                         stMatrix,
+                        bufW, bufH,
                         restoreActive,
                         restoreActive ? provider.getCropX() : 0f,
                         restoreActive ? provider.getCropY() : 0f,

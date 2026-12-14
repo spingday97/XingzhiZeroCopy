@@ -173,6 +173,7 @@ public final class XingzhiZeroCopyRenderer {
     private int uDispSt = -1, uDispSize = -1, uDispSrcSize = -1, uDispArea = -1;
     private int uDispActive = -1, uDispPreserve = -1, uDispAdjust = -1;
 
+    private final ByteBuffer markerBuf = ByteBuffer.allocateDirect(80 * 4);
     private final byte[] rowBytes = new byte[80 * 4];
     private final int[] rowUnsigned = new int[80 * 4];
     private final XingzhiScriptRuntime.JsMarkerEngine jsMarkerEngine = new XingzhiScriptRuntime.JsMarkerEngine();
@@ -302,6 +303,7 @@ public final class XingzhiZeroCopyRenderer {
 
     public XingzhiRenderer.DrawResult drawFrame(
             float[] stMatrix,
+            int srcW, int srcH,
             boolean restoreActive,
             float cropX, float cropY, float cropW, float cropH,
             Map<String, byte[]> tables, Set<String> wantIds,
@@ -313,12 +315,14 @@ public final class XingzhiZeroCopyRenderer {
             EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_HEIGHT, dims, 1);
             int surfW = Math.max(1, dims[0]);
             int surfH = Math.max(1, dims[1]);
+            int refW = Math.max(320, srcW > 0 ? srcW : surfW);
+            int refH = Math.max(180, srcH > 0 ? srcH : surfH);
 
             if (!restoreActive || tables == null || wantIds == null || cropW <= 0.05f || cropH <= 0.05f) {
                 pboPrimed = false;
                 lastGoodId = null;
                 lastGoodAt = 0L;
-                renderSinglePass(stMatrix, surfW, surfH, 0f, 0f, 0f, 0f, false, detailMode);
+                renderSinglePass(stMatrix, surfW, surfH, refW, refH, 0f, 0f, 0f, 0f, false, detailMode);
                 EGL14.eglSwapBuffers(eglDisplay, eglSurface);
                 return null;
             }
@@ -387,7 +391,7 @@ public final class XingzhiZeroCopyRenderer {
                 }
             }
 
-            renderSinglePass(stMatrix, surfW, surfH, cropX, cropY, cropW, cropH, canRestore, detailMode);
+            renderSinglePass(stMatrix, surfW, surfH, refW, refH, cropX, cropY, cropW, cropH, canRestore, detailMode);
             EGL14.eglSwapBuffers(eglDisplay, eglSurface);
             return result;
         } catch (Throwable t) {
@@ -408,29 +412,15 @@ public final class XingzhiZeroCopyRenderer {
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex);
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3);
 
-        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[pboWriteIdx]);
-        GLES30.glReadPixels(0, 0, 80, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0);
-
-        boolean readOk = false;
-        if (pboPrimed) {
-            int readIdx = 1 - pboWriteIdx;
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[readIdx]);
-            Buffer mapped = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, 80 * 4, GLES30.GL_MAP_READ_BIT);
-            if (mapped instanceof ByteBuffer) {
-                ((ByteBuffer) mapped).get(rowBytes);
-                readOk = true;
-            }
-            GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER);
-        }
-        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
+        markerBuf.position(0);
+        GLES30.glReadPixels(0, 0, 80, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, markerBuf);
+        markerBuf.position(0);
+        markerBuf.get(rowBytes);
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
-
-        pboWriteIdx = 1 - pboWriteIdx;
-        pboPrimed = true;
-        return readOk;
+        return true;
     }
 
-    private void renderSinglePass(float[] stMatrix, int surfW, int surfH,
+    private void renderSinglePass(float[] stMatrix, int surfW, int surfH, int refW, int refH,
                                   float cx, float cy, float cw, float ch,
                                   boolean active, int detailMode) {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
@@ -438,7 +428,7 @@ public final class XingzhiZeroCopyRenderer {
         GLES30.glUseProgram(displayProg);
         GLES30.glUniformMatrix4fv(uDispSt, 1, false, stMatrix, 0);
         GLES30.glUniform2f(uDispSize, surfW, surfH);
-        GLES30.glUniform2f(uDispSrcSize, Math.max(surfW, 1920f), Math.max(surfH, 1080f));
+        GLES30.glUniform2f(uDispSrcSize, refW, refH);
         GLES30.glUniform4f(uDispArea, cx, cy, cw, ch);
         GLES30.glUniform1f(uDispActive, active ? 1f : 0f);
         boolean preserve = (detailMode != 2);
