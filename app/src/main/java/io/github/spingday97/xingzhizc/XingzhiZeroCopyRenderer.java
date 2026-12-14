@@ -196,6 +196,7 @@ public final class XingzhiZeroCopyRenderer {
     private final int[] pboIds = new int[2];
     private final long[] pboFences = new long[2];
     private final long[] pboQueuedAt = new long[2];
+    private int pboReadIdx = 0;
     private int pboWriteIdx = 0;
     private boolean pboFallbackSync = false;
 
@@ -316,6 +317,7 @@ public final class XingzhiZeroCopyRenderer {
                 pboQueuedAt[i] = 0L;
             }
             GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
+            pboReadIdx = 0;
             pboWriteIdx = 0;
             pboFallbackSync = (pboIds[0] == 0 || pboIds[1] == 0);
             jsMarkerTried = false;
@@ -404,7 +406,10 @@ public final class XingzhiZeroCopyRenderer {
             } else if (lastGoodId != null && (now - lastGoodAt) < 700L && tables.containsKey(lastGoodId)) {
                 useId = lastGoodId;
                 useFine = lastGoodFine;
-            }
+            } else if (lastGoodId != null) {
+                        lastGoodId = null;
+                        clearPboFences();
+                    }
 
             boolean canRestore = false;
             if (useId != null) {
@@ -427,8 +432,8 @@ public final class XingzhiZeroCopyRenderer {
                     canRestore = useId.equals(uploadedTableId);
                 }
             }
-
-            renderSinglePass(stMatrix, surfW, surfH, refW, refH, cropX, cropY, cropW, cropH, canRestore, !canRestore && hadRestored, detailMode, enhanceEnabled);
+            boolean maskGap = !canRestore && hadRestored && lastGoodAt > 0L && (now - lastGoodAt) < 5000L;
+            renderSinglePass(stMatrix, surfW, surfH, refW, refH, cropX, cropY, cropW, cropH, canRestore, maskGap, detailMode, enhanceEnabled);
             EGL14.eglSwapBuffers(eglDisplay, eglSurface);
             return result;
         } catch (Throwable t) {
@@ -445,6 +450,8 @@ public final class XingzhiZeroCopyRenderer {
                 pboQueuedAt[i] = 0L;
             }
         }
+            pboReadIdx = 0;
+            pboWriteIdx = 0;
     }
 
     private boolean sampleMarkerAsyncPbo(float[] stMatrix, float cx, float cy, float cw, float ch, long now) {
@@ -468,13 +475,14 @@ public final class XingzhiZeroCopyRenderer {
             return true;
         }
         boolean readReady = false;
-        int readIdx = 1 - pboWriteIdx;
-        if (pboFences[readIdx] != 0L) {
-            int st = GLES30.glClientWaitSync(pboFences[readIdx], 0, 0L);
+        for (int tries = 0; tries < 2; tries++) {
+        if (pboFences[pboReadIdx] == 0L) break;
+            int st = GLES30.glClientWaitSync(pboFences[pboReadIdx], 0, 0L);
             if (st == GLES30.GL_ALREADY_SIGNALED || st == GLES30.GL_CONDITION_SATISFIED) {
-                GLES30.glDeleteSync(pboFences[readIdx]);
-                pboFences[readIdx] = 0L;
-                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[readIdx]);
+                GLES30.glDeleteSync(pboFences[pboReadIdx]);
+                pboFences[pboReadIdx] = 0L;
+                pboQueuedAt[pboReadIdx] = 0L;
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[pboReadIdx]);
                 Buffer mapped = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, 80 * 4, GLES30.GL_MAP_READ_BIT);
                 if (mapped instanceof ByteBuffer) {
                     ByteBuffer bb = (ByteBuffer) mapped;
@@ -485,10 +493,15 @@ public final class XingzhiZeroCopyRenderer {
                     pboFallbackSync = true;
                 }
                 GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER);
-                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
-            } else if (st == GLES30.GL_WAIT_FAILED || (now - pboQueuedAt[readIdx]) > 500L) {
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0;)
+                pboReadIdx = 1 - pboReadIdx;
+                if (pboFallbackSync) break;
+            } else if (st == GLES30.GL_WAIT_FAILED || (now - pboQueuedAt[pboReadIdx]) > 500L) {
                 clearPboFences();
                 pboFallbackSync = true;
+                break;
+            } else {
+                break;
             }
         }
         if (!pboFallbackSync && pboFences[pboWriteIdx] == 0L) {
@@ -499,7 +512,7 @@ public final class XingzhiZeroCopyRenderer {
             if (fence != 0L) {
                 pboFences[pboWriteIdx] = fence;
                 pboQueuedAt[pboWriteIdx] = now;
-                pboWriteIdx = readIdx;
+                pboWriteIdx = 1 - pboWriteIdx;
                 GLES30.glFlush();
             } else {
                 pboFallbackSync = true;
