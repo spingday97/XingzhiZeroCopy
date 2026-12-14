@@ -1,0 +1,142 @@
+name: Patch XingzhiZeroCopy v1.0.2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply v1.0.2 white-screen fix and same-frame marker readback
+        run: |
+          python3 - << 'EOF_PY'
+          import re
+
+          p = "app/src/main/java/io/github/spingday97/xingzhizc/XingzhiZeroCopyBridge.java"
+          s = open(p, encoding="utf-8").read()
+          s = s.replace("        installMediaCodecHook();\n", "")
+          helper = """    private static int[] computeBufferSize(int rawW, int rawH) {
+                  int w = rawW >= 320 ? rawW : 1920;
+                  int h = rawH >= 180 ? rawH : 1080;
+                  if (h > 1080) {
+                      w = Math.max(320, Math.round(w * 1080f / h));
+                      h = 1080;
+                  }
+                  if (w > 2560) {
+                      h = Math.max(180, Math.round(h * 2560f / w));
+                      w = 2560;
+                  }
+                  w = (w + 1) & ~1;
+                  h = (h + 1) & ~1;
+                  return new int[]{w, h};
+              }
+
+          """
+          s = s.replace("    private static BridgeInstance createSurfaceViewBridge(", helper + "    private static BridgeInstance createSurfaceViewBridge(", 1)
+          s = s.replace(
+              "final BridgeInstance inst = new BridgeInstance(sv, realSurface);",
+              "int[] dims = computeBufferSize(sv.getWidth(), sv.getHeight());\n        final BridgeInstance inst = new BridgeInstance(sv, realSurface, dims[0], dims[1]);",
+              1
+          )
+          s = s.replace(
+              "BridgeInstance created = new BridgeInstance(null, realSurface);",
+              "BridgeInstance created = new BridgeInstance(null, realSurface, 1920, 1080);",
+              1
+          )
+          s = s.replace(
+              "private volatile SurfaceTexture inputSt;",
+              "private volatile int bufW;\n        private volatile int bufH;\n        private volatile SurfaceTexture inputSt;",
+              1
+          )
+          s = s.replace(
+              "public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}",
+              """public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+                          if (released || width < 320 || height < 180) return;
+                          final int[] dims = computeBufferSize(width, height);
+                          if (dims[0] == bufW && dims[1] == bufH) return;
+                          bufW = dims[0];
+                          bufH = dims[1];
+                          glHandler.post(() -> {
+                              SurfaceTexture st = inputSt;
+                              if (!released && st != null) {
+                                  try { st.setDefaultBufferSize(dims[0], dims[1]); } catch (Throwable ignored) {}
+                              }
+                          });
+                      }""",
+              1
+          )
+          s = s.replace(
+              "BridgeInstance(SurfaceView sv, Surface realSurface) {",
+              "BridgeInstance(SurfaceView sv, Surface realSurface, int initW, int initH) {\n            this.bufW = initW;\n            this.bufH = initH;",
+              1
+          )
+          s = s.replace(
+              "SurfaceTexture st = new SurfaceTexture(oesId);",
+              "SurfaceTexture st = new SurfaceTexture(oesId);\n                    st.setDefaultBufferSize(bufW, bufH);",
+              1
+          )
+          s = s.replace(
+              "XingzhiRenderer.DrawResult res = renderer.drawFrame(\n                        stMatrix,",
+              "XingzhiRenderer.DrawResult res = renderer.drawFrame(\n                        stMatrix,\n                        bufW, bufH,",
+              1
+          )
+          open(p, "w", encoding="utf-8").write(s)
+
+          p = "app/src/main/java/io/github/spingday97/xingzhizc/XingzhiZeroCopyRenderer.java"
+          s = open(p, encoding="utf-8").read()
+          s = s.replace(
+              "private final byte[] rowBytes = new byte[80 * 4];",
+              "private final ByteBuffer markerBuf = ByteBuffer.allocateDirect(80 * 4);\n    private final byte[] rowBytes = new byte[80 * 4];",
+              1
+          )
+          s = s.replace(
+              "public XingzhiRenderer.DrawResult drawFrame(\n            float[] stMatrix,",
+              "public XingzhiRenderer.DrawResult drawFrame(\n            float[] stMatrix,\n            int srcW, int srcH,",
+              1
+          )
+          s = s.replace(
+              "int surfH = Math.max(1, dims[1]);",
+              "int surfH = Math.max(1, dims[1]);\n            int refW = Math.max(320, srcW > 0 ? srcW : surfW);\n            int refH = Math.max(180, srcH > 0 ? srcH : surfH);",
+              1
+          )
+          s = s.replace(
+              "renderSinglePass(stMatrix, surfW, surfH, 0f, 0f, 0f, 0f, false, detailMode);",
+              "renderSinglePass(stMatrix, surfW, surfH, refW, refH, 0f, 0f, 0f, 0f, false, detailMode);",
+              1
+          )
+          s = s.replace(
+              "renderSinglePass(stMatrix, surfW, surfH, cropX, cropY, cropW, cropH, canRestore, detailMode);",
+              "renderSinglePass(stMatrix, surfW, surfH, refW, refH, cropX, cropY, cropW, cropH, canRestore, detailMode);",
+              1
+          )
+          s = s.replace(
+              "private void renderSinglePass(float[] stMatrix, int surfW, int surfH,",
+              "private void renderSinglePass(float[] stMatrix, int surfW, int surfH, int refW, int refH,",
+              1
+          )
+          s = s.replace(
+              "GLES30.glUniform2f(uDispSrcSize, Math.max(surfW, 1920f), Math.max(surfH, 1080f));",
+              "GLES30.glUniform2f(uDispSrcSize, refW, refH);",
+              1
+          )
+          s = re.sub(
+              r'GLES30\.glBindBuffer\(GLES30\.GL_PIXEL_PACK_BUFFER, pboIds\[pboWriteIdx\]\);[\s\S]*?return readOk;',
+              'markerBuf.position(0);\n        GLES30.glReadPixels(0, 0, 80, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, markerBuf);\n        markerBuf.position(0);\n        markerBuf.get(rowBytes);\n        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);\n        return true;',
+              s,
+              count=1
+          )
+          open(p, "w", encoding="utf-8").write(s)
+
+          gp = "app/build.gradle"
+          g = open(gp, encoding="utf-8").read().replace("versionCode 2", "versionCode 3").replace('versionName "1.0.1"', 'versionName "1.0.2"')
+          open(gp, "w", encoding="utf-8").write(g)
+          EOF_PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "v1.0.2: fix white screen (remove MediaCodec double-hijack + setDefaultBufferSize) & same-frame marker"
+          git push
