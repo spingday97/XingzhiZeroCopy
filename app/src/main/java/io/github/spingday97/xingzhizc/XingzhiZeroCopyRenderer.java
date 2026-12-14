@@ -493,7 +493,7 @@ public final class XingzhiZeroCopyRenderer {
                     pboFallbackSync = true;
                 }
                 GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER);
-                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0;)
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
                 pboReadIdx = 1 - pboReadIdx;
                 if (pboFallbackSync) break;
             } else if (st == GLES30.GL_WAIT_FAILED || (now - pboQueuedAt[pboReadIdx]) > 500L) {
