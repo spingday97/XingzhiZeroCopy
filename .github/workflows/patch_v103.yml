@@ -1,0 +1,533 @@
+name: Patch XingzhiZeroCopy v1.0.3
+
+on:
+  push:
+    paths:
+      - '.github/workflows/patch_v103.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply v1.0.3 upgrade
+        run: |
+          python3 - << 'PY'
+          import re
+          from pathlib import Path
+
+          def must_replace(text, old, new, label):
+              assert old in text, f"Missing target block: {label}"
+              return text.replace(old, new, 1)
+
+          # 1. app/build.gradle
+          p = Path("app/build.gradle")
+          s = p.read_text(encoding="utf-8")
+          s = must_replace(s, 'versionCode 3\n        versionName "1.0.2"', 'versionCode 4\n        versionName "1.0.3"', "version")
+          p.write_text(s, encoding="utf-8")
+
+          # 2. XingzhiZeroCopyBridge.java
+          p = Path("app/src/main/java/io/github/spingday97/xingzhizc/XingzhiZeroCopyBridge.java")
+          s = p.read_text(encoding="utf-8")
+          s = must_replace(s,
+              "import android.media.MediaCodec;\nimport android.media.MediaCrypto;\nimport android.media.MediaFormat;\nimport android.os.Build;\n",
+              "", "mc imports")
+          s = must_replace(s,
+              "    private static final WeakHashMap<MediaCodec, BridgeInstance> sMcBridges = new WeakHashMap<>();\n",
+              "", "sMcBridges")
+          s, n = re.subn(
+              r"    private static void installMediaCodecHook\(\) \{.*?(?=    private static SurfaceView resolveSurfaceView)",
+              "", s, count=1, flags=re.S)
+          assert n == 1, "installMediaCodecHook block not found"
+          s = must_replace(s,
+              "                        restoreActive ? provider.getSessionKey() : null\n                );",
+              "                        restoreActive ? provider.getSessionKey() : null,\n                        XingzhiConfig.isEnhanceEnabled()\n                );",
+              "drawFrame call")
+          p.write_text(s, encoding="utf-8")
+
+          # 3. XingzhiZeroCopyRenderer.java
+          p = Path("app/src/main/java/io/github/spingday97/xingzhizc/XingzhiZeroCopyRenderer.java")
+          s = p.read_text(encoding="utf-8")
+
+          s = must_replace(s,
+              '            + "uniform float uActive;\\n"\n',
+              '            + "uniform float uActive;\\n"\n            + "uniform float uMask;\\n"\n',
+              "uMask uniform")
+
+          s = must_replace(s,
+              '            + "vec3 restoreTile(vec2 block,vec2 q,vec2 tileUv,float guardPx){\\n"\n'
+              '            + "  ivec4 m=cell(block);\\n"\n'
+              '            + "  if((m.b&4)!=0) q.y=1.-q.y;\\n"\n'
+              '            + "  if((m.b&2)!=0) q.x=1.-q.x;\\n"\n'
+              '            + "  if((m.b&1)!=0) q=q.yx;\\n"\n'
+              '            + "  vec2 guardUv=min(vec2(max(guardPx,0.55))/uSrcSize,tileUv*0.42);\\n"\n'
+              '            + "  vec2 baseTop=uArea.xy+vec2(0.,uArea.w/45.)+vec2(m.xy)*tileUv;\\n"\n'
+              '            + "  vec2 atTop=baseTop+clamp(q*tileUv,guardUv,tileUv-guardUv);\\n"\n'
+              '            + "  int k=m.a%6;\\n"\n'
+              '            + "  int inv=m.a+(k==1?1:(k==2?-1:0));\\n"\n'
+              '            + "  return permute(sampleOesTop(atTop),inv);\\n"\n'
+              '            + "}\\n"\n',
+              '            + "vec3 restoreTile(vec2 block,vec2 q,vec2 tileUv,float guardPx,bool filterEdge){\\n"\n'
+              '            + "  ivec4 m=cell(block);\\n"\n'
+              '            + "  if((m.b&4)!=0) q.y=1.-q.y;\\n"\n'
+              '            + "  if((m.b&2)!=0) q.x=1.-q.x;\\n"\n'
+              '            + "  if((m.b&1)!=0) q=q.yx;\\n"\n'
+              '            + "  vec2 guardUv=min(vec2(max(guardPx,0.55))/uSrcSize,tileUv*0.42);\\n"\n'
+              '            + "  vec2 baseTop=uArea.xy+vec2(0.,uArea.w/45.)+vec2(m.xy)*tileUv;\\n"\n'
+              '            + "  vec2 atTop=baseTop+clamp(q*tileUv,guardUv,tileUv-guardUv);\\n"\n'
+              '            + "  int k=m.a%6;\\n"\n'
+              '            + "  int inv=m.a+(k==1?1:(k==2?-1:0));\\n"\n'
+              '            + "  vec3 c=permute(sampleOesTop(atTop),inv);\\n"\n'
+              '            + "  if(filterEdge&&uAdjust.z>0.){\\n"\n'
+              '            + "    vec2 deepUv=min(vec2(guardPx+1.5)/uSrcSize,tileUv*0.40);\\n"\n'
+              '            + "    vec3 inner=permute(sampleOesTop(baseTop+clamp(q*tileUv,deepUv,tileUv-deepUv)),inv);\\n"\n'
+              '            + "    float flatRegion=1.-smoothstep(.018,.075,contrast(c,inner));\\n"\n'
+              '            + "    float dark=1.-smoothstep(.12,.55,dot(c,luma));\\n"\n'
+              '            + "    c=mix(c,inner,flatRegion*uAdjust.z*(.35+.4*dark));\\n"\n'
+              '            + "  }\\n"\n'
+              '            + "  return c;\\n"\n'
+              '            + "}\\n"\n'
+              '            + "vec3 sharpenTile(vec2 block,vec2 q,vec2 tileUv,vec3 c){\\n"\n'
+              '            + "  ivec4 m=cell(block);\\n"\n'
+              '            + "  if((m.b&4)!=0) q.y=1.-q.y;\\n"\n'
+              '            + "  if((m.b&2)!=0) q.x=1.-q.x;\\n"\n'
+              '            + "  if((m.b&1)!=0) q=q.yx;\\n"\n'
+              '            + "  vec2 atTop=uArea.xy+vec2(0.,uArea.w/45.)+(vec2(m.xy)+q)*tileUv;\\n"\n'
+              '            + "  vec2 dx=vec2(1./uSrcSize.x,0.),dy=vec2(0.,1./uSrcSize.y);\\n"\n'
+              '            + "  vec3 avg=(sampleOesTop(atTop-dx)+sampleOesTop(atTop+dx)+sampleOesTop(atTop-dy)+sampleOesTop(atTop+dy))*.25;\\n"\n'
+              '            + "  int k=m.a%6;\\n"\n'
+              '            + "  avg=permute(avg,m.a+(k==1?1:(k==2?-1:0)));\\n"\n'
+              '            + "  float high=dot(c-avg,luma);\\n"\n'
+              '            + "  return c+uAdjust.x*smoothstep(.008,.035,abs(high))*clamp(high,-.07,.07);\\n"\n'
+              '            + "}\\n"\n',
+              "restoreTile+sharpenTile")
+
+          s = must_replace(s,
+              '            + "  if(uActive<0.5||vUv.x<uArea.x||vUv.x>=uArea.x+uArea.z||vUv.y<uArea.y||vUv.y>=uArea.y+uArea.w){\\n"\n'
+              '            + "    pixel=vec4(sampleOesTop(vUv),1.);\\n"\n'
+              '            + "    return;\\n"\n'
+              '            + "  }\\n"\n',
+              '            + "  bool inArea=vUv.x>=uArea.x&&vUv.x<uArea.x+uArea.z&&vUv.y>=uArea.y&&vUv.y<uArea.y+uArea.w;\\n"\n'
+              '            + "  if(!inArea){\\n"\n'
+              '            + "    pixel=vec4(sampleOesTop(vUv),1.);\\n"\n'
+              '            + "    return;\\n"\n'
+              '            + "  }\\n"\n'
+              '            + "  if(uActive<0.5){\\n"\n'
+              '            + "    pixel=uMask>0.5?vec4(0.063,0.086,0.098,1.):vec4(sampleOesTop(vUv),1.);\\n"\n'
+              '            + "    return;\\n"\n'
+              '            + "  }\\n"\n',
+              "uMask cover")
+
+          s = must_replace(s,
+              '            + "  if(gap>=g||max(uAdjust.y,uAdjust.z)==0.){\\n"\n'
+              '            + "    pixel=vec4(restoreTile(block,q,tileUv,0.55),1.);\\n"\n'
+              '            + "    return;\\n"\n'
+              '            + "  }\\n"\n'
+              '            + "  vec3 inside=restoreTile(block,q,tileUv,g);\\n"\n'
+              '            + "  vec3 c=inside;\\n"\n'
+              '            + "  vec2 adj=clamp(block+sign(q-0.5),vec2(0.),grid-1.);\\n"\n'
+              '            + "  vec2 t=min(vec2(1.),d/g);\\n"\n'
+              '            + "  vec2 blend=0.5*(1.-t*t*t*t*(4.-3.*t))*abs(adj-block);\\n"\n'
+              '            + "  float delta=0.;\\n"\n'
+              '            + "  if(blend.x>0.){\\n"\n'
+              '            + "    vec3 right=restoreTile(vec2(adj.x,block.y),vec2(1.-q.x,q.y),tileUv,g);\\n"\n'
+              '            + "    delta=contrast(inside,right);\\n"\n'
+              '            + "    c=mix(c,right,blend.x);\\n"\n'
+              '            + "  }\\n"\n'
+              '            + "  if(blend.y>0.){\\n"\n'
+              '            + "    vec3 row=restoreTile(vec2(block.x,adj.y),vec2(q.x,1.-q.y),tileUv,g);\\n"\n'
+              '            + "    delta=max(delta,contrast(inside,row));\\n"\n'
+              '            + "    c=mix(c,row,blend.y);\\n"\n'
+              '            + "  }\\n"\n'
+              '            + "  float stroke=smoothstep(.08,.20,delta);\\n"\n'
+              '            + "  if(stroke>0.01){\\n"\n'
+              '            + "    vec3 nearEdge=restoreTile(block,q,tileUv,0.75);\\n"\n'
+              '            + "    c=mix(c,nearEdge,stroke*(uPreserve>0. ? .92 : .72)*(1.-extra*.22));\\n"\n'
+              '            + "  }\\n"\n',
+              '            + "  if(gap>=g||max(uAdjust.y,uAdjust.z)==0.){\\n"\n'
+              '            + "    vec3 c=restoreTile(block,q,tileUv,0.55,false);\\n"\n'
+              '            + "    if(uAdjust.x>0.&&gap>max(2.5,g)) c=sharpenTile(block,q,tileUv,c);\\n"\n'
+              '            + "    pixel=vec4(c,1.);\\n"\n'
+              '            + "    return;\\n"\n'
+              '            + "  }\\n"\n'
+              '            + "  vec3 inside=restoreTile(block,q,tileUv,g,true);\\n"\n'
+              '            + "  vec3 c=inside;\\n"\n'
+              '            + "  vec2 adj=clamp(block+sign(q-0.5),vec2(0.),grid-1.);\\n"\n'
+              '            + "  vec2 t=min(vec2(1.),d/g);\\n"\n'
+              '            + "  vec2 blend=0.5*(1.-t*t*t*t*(4.-3.*t))*abs(adj-block);\\n"\n'
+              '            + "  float delta=0.;\\n"\n'
+              '            + "  if(blend.x>0.){\\n"\n'
+              '            + "    vec3 right=restoreTile(vec2(adj.x,block.y),vec2(1.-q.x,q.y),tileUv,g,true);\\n"\n'
+              '            + "    delta=contrast(inside,right);\\n"\n'
+              '            + "    c=mix(c,right,blend.x);\\n"\n'
+              '            + "  }\\n"\n'
+              '            + "  if(blend.y>0.){\\n"\n'
+              '            + "    vec3 row=restoreTile(vec2(block.x,adj.y),vec2(q.x,1.-q.y),tileUv,g,true);\\n"\n'
+              '            + "    delta=max(delta,contrast(inside,row));\\n"\n'
+              '            + "    c=mix(c,row,blend.y);\\n"\n'
+              '            + "  }\\n"\n'
+              '            + "  vec3 nearEdge=restoreTile(block,q,tileUv,0.75,false);\\n"\n'
+              '            + "  vec3 diff=nearEdge-c;\\n"\n'
+              '            + "  float dy=dot(diff,luma);\\n"\n'
+              '            + "  float stroke=max(smoothstep(.08,.20,delta),smoothstep(.23,.34,abs(dy)));\\n"\n'
+              '            + "  float tint=uAdjust.z*(1.-smoothstep(.04,.16,delta))*smoothstep(.02,.12,peak(abs(diff-dy)));\\n"\n'
+              '            + "  nearEdge-=tint*(diff-dy);\\n"\n'
+              '            + "  c=mix(c,nearEdge,stroke*(uPreserve>0. ? .92 : .72)*(1.-extra*.22));\\n"\n',
+              "seam+tint")
+
+          s = must_replace(s,
+              "    private final int[] pboIds = new int[2];\n"
+              "    private int pboWriteIdx = 0;\n"
+              "    private boolean pboPrimed = false;\n\n"
+              "    private int markerProg = 0;\n"
+              "    private int uMarkerSt = -1, uMarkerArea = -1;\n\n"
+              "    private int displayProg = 0;\n"
+              "    private int uDispSt = -1, uDispSize = -1, uDispSrcSize = -1, uDispArea = -1;\n"
+              "    private int uDispActive = -1, uDispPreserve = -1, uDispAdjust = -1;\n\n"
+              "    private final ByteBuffer markerBuf = ByteBuffer.allocateDirect(80 * 4);\n"
+              "    private final byte[] rowBytes = new byte[80 * 4];\n"
+              "    private final int[] rowUnsigned = new int[80 * 4];\n"
+              "    private final XingzhiScriptRuntime.JsMarkerEngine jsMarkerEngine = new XingzhiScriptRuntime.JsMarkerEngine();\n\n"
+              "    private String uploadedTableId = null;\n"
+              "    private String lastGoodId = null;\n"
+              "    private boolean lastGoodFine = false;\n"
+              "    private long lastGoodAt = 0L;",
+              "    private final int[] pboIds = new int[2];\n"
+              "    private final long[] pboFences = new long[2];\n"
+              "    private final long[] pboQueuedAt = new long[2];\n"
+              "    private int pboWriteIdx = 0;\n"
+              "    private boolean pboFallbackSync = false;\n\n"
+              "    private int markerProg = 0;\n"
+              "    private int uMarkerSt = -1, uMarkerArea = -1;\n\n"
+              "    private int displayProg = 0;\n"
+              "    private int uDispSt = -1, uDispSize = -1, uDispSrcSize = -1, uDispArea = -1;\n"
+              "    private int uDispActive = -1, uDispMask = -1, uDispPreserve = -1, uDispAdjust = -1;\n\n"
+              "    private final ByteBuffer markerBuf = ByteBuffer.allocateDirect(80 * 4);\n"
+              "    private final ByteBuffer tableUploadBuf = ByteBuffer.allocateDirect(80 * 44 * 4);\n"
+              "    private final byte[] rowBytes = new byte[80 * 4];\n"
+              "    private final int[] rowUnsigned = new int[80 * 4];\n"
+              "    private final XingzhiScriptRuntime.JsMarkerEngine jsMarkerEngine = new XingzhiScriptRuntime.JsMarkerEngine();\n"
+              "    private boolean jsMarkerTried = false;\n\n"
+              "    private String uploadedTableId = null;\n"
+              "    private String lastGoodId = null;\n"
+              "    private boolean lastGoodFine = false;\n"
+              "    private long lastGoodAt = 0L;\n"
+              "    private boolean hadRestored = false;",
+              "fields")
+
+          s = must_replace(s,
+              '            uDispActive = GLES30.glGetUniformLocation(displayProg, "uActive");\n',
+              '            uDispActive = GLES30.glGetUniformLocation(displayProg, "uActive");\n'
+              '            uDispMask = GLES30.glGetUniformLocation(displayProg, "uMask");\n',
+              "uDispMask loc")
+
+          s = must_replace(s,
+              "            for (int i = 0; i < 2; i++) {\n"
+              "                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[i]);\n"
+              "                GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, 80 * 4, null, GLES30.GL_STREAM_READ);\n"
+              "            }\n"
+              "            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);\n"
+              "            pboWriteIdx = 0;\n"
+              "            pboPrimed = false;\n\n"
+              "            XingzhiScriptRuntime.Snapshot snap = XingzhiScriptRuntime.get(null);\n"
+              "            if (snap.jsMarkerReady && snap.readMarkerJs != null) {\n"
+              "                jsMarkerEngine.init(snap.readMarkerJs);\n"
+              "            }\n\n"
+              "            uploadedTableId = null;\n"
+              "            lastGoodId = null;\n"
+              "            lastGoodAt = 0L;",
+              "            for (int i = 0; i < 2; i++) {\n"
+              "                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[i]);\n"
+              "                GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, 80 * 4, null, GLES30.GL_STREAM_READ);\n"
+              "                pboFences[i] = 0L;\n"
+              "                pboQueuedAt[i] = 0L;\n"
+              "            }\n"
+              "            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);\n"
+              "            pboWriteIdx = 0;\n"
+              "            pboFallbackSync = (pboIds[0] == 0 || pboIds[1] == 0);\n"
+              "            jsMarkerTried = false;\n"
+              "            uploadedTableId = null;\n"
+              "            lastGoodId = null;\n"
+              "            lastGoodAt = 0L;\n"
+              "            hadRestored = false;",
+              "init pbo")
+
+          s = must_replace(s,
+              "            int detailMode, Map<String, float[]> regions, String sessionKey) {",
+              "            int detailMode, Map<String, float[]> regions, String sessionKey, boolean enhanceEnabled) {",
+              "drawFrame sig")
+
+          s = must_replace(s,
+              "            if (!restoreActive || tables == null || wantIds == null || cropW <= 0.05f || cropH <= 0.05f) {\n"
+              "                pboPrimed = false;\n"
+              "                lastGoodId = null;\n"
+              "                lastGoodAt = 0L;\n"
+              "                renderSinglePass(stMatrix, surfW, surfH, refW, refH, 0f, 0f, 0f, 0f, false, detailMode);\n"
+              "                EGL14.eglSwapBuffers(eglDisplay, eglSurface);\n"
+              "                return null;\n"
+              "            }\n\n"
+              "            boolean hasMarkerBytes = sampleMarkerAsyncPbo(stMatrix, cropX, cropY, cropW, cropH);\n\n"
+              "            String useId = null;\n"
+              "            boolean useFine = false;\n"
+              "            XingzhiRenderer.DrawResult result = null;\n"
+              "            long now = System.currentTimeMillis();",
+              "            if (!restoreActive || tables == null || wantIds == null || cropW <= 0.05f || cropH <= 0.05f) {\n"
+              "                clearPboFences();\n"
+              "                lastGoodId = null;\n"
+              "                lastGoodAt = 0L;\n"
+              "                hadRestored = false;\n"
+              "                renderSinglePass(stMatrix, surfW, surfH, refW, refH, 0f, 0f, 0f, 0f, false, false, detailMode, false);\n"
+              "                EGL14.eglSwapBuffers(eglDisplay, eglSurface);\n"
+              "                return null;\n"
+              "            }\n\n"
+              "            long now = System.currentTimeMillis();\n"
+              "            boolean hasMarkerBytes = sampleMarkerAsyncPbo(stMatrix, cropX, cropY, cropW, cropH, now);\n\n"
+              "            String useId = null;\n"
+              "            boolean useFine = false;\n"
+              "            XingzhiRenderer.DrawResult result = null;",
+              "drawFrame inactive+now")
+
+          s = must_replace(s,
+              "                        lastGoodAt = now;\n"
+              "                        result = new XingzhiRenderer.DrawResult(null, useId, outW, outH, false, probe.copies);",
+              "                        lastGoodAt = now;\n"
+              "                        hadRestored = true;\n"
+              "                        result = new XingzhiRenderer.DrawResult(null, useId, outW, outH, false, probe.copies);",
+              "hadRestored")
+
+          s = must_replace(s,
+              "                        if (tableBytes.length == mapW * mapH * 4) {\n"
+              "                            ByteBuffer mapBuf = ByteBuffer.allocateDirect(tableBytes.length);\n"
+              "                            mapBuf.put(tableBytes);\n"
+              "                            mapBuf.position(0);\n"
+              "                            GLES30.glActiveTexture(GLES30.GL_TEXTURE1);\n"
+              "                            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, inverseTex);\n"
+              "                            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, mapW, mapH, 0,\n"
+              "                                    GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, mapBuf);",
+              "                        if (tableBytes.length == mapW * mapH * 4 && tableBytes.length <= tableUploadBuf.capacity()) {\n"
+              "                            tableUploadBuf.clear();\n"
+              "                            tableUploadBuf.put(tableBytes);\n"
+              "                            tableUploadBuf.flip();\n"
+              "                            GLES30.glActiveTexture(GLES30.GL_TEXTURE1);\n"
+              "                            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, inverseTex);\n"
+              "                            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, mapW, mapH, 0,\n"
+              "                                    GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, tableUploadBuf);",
+              "tableUploadBuf")
+
+          s = must_replace(s,
+              "            renderSinglePass(stMatrix, surfW, surfH, refW, refH, cropX, cropY, cropW, cropH, canRestore, detailMode);",
+              "            renderSinglePass(stMatrix, surfW, surfH, refW, refH, cropX, cropY, cropW, cropH, canRestore, !canRestore && hadRestored, detailMode, enhanceEnabled);",
+              "renderSinglePass call")
+
+          s = must_replace(s,
+              "    private boolean sampleMarkerAsyncPbo(float[] stMatrix, float cx, float cy, float cw, float ch) {\n"
+              "        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo);\n"
+              "        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,\n"
+              "                GLES30.GL_TEXTURE_2D, markerTex, 0);\n"
+              "        GLES30.glViewport(0, 0, 80, 1);\n"
+              "        GLES30.glUseProgram(markerProg);\n"
+              "        GLES30.glUniformMatrix4fv(uMarkerSt, 1, false, stMatrix, 0);\n"
+              "        GLES30.glUniform4f(uMarkerArea, cx, cy, cw, ch);\n"
+              "        GLES30.glActiveTexture(GLES30.GL_TEXTURE0);\n"
+              "        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex);\n"
+              "        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3);\n\n"
+              "        markerBuf.position(0);\n"
+              "        GLES30.glReadPixels(0, 0, 80, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, markerBuf);\n"
+              "        markerBuf.position(0);\n"
+              "        markerBuf.get(rowBytes);\n"
+              "        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);\n"
+              "        return true;\n"
+              "    }",
+              "    private void clearPboFences() {\n"
+              "        for (int i = 0; i < 2; i++) {\n"
+              "            if (pboFences[i] != 0L) {\n"
+              "                try { GLES30.glDeleteSync(pboFences[i]); } catch (Throwable ignored) {}\n"
+              "                pboFences[i] = 0L;\n"
+              "                pboQueuedAt[i] = 0L;\n"
+              "            }\n"
+              "        }\n"
+              "    }\n\n"
+              "    private boolean sampleMarkerAsyncPbo(float[] stMatrix, float cx, float cy, float cw, float ch, long now) {\n"
+              "        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo);\n"
+              "        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,\n"
+              "                GLES30.GL_TEXTURE_2D, markerTex, 0);\n"
+              "        GLES30.glViewport(0, 0, 80, 1);\n"
+              "        GLES30.glUseProgram(markerProg);\n"
+              "        GLES30.glUniformMatrix4fv(uMarkerSt, 1, false, stMatrix, 0);\n"
+              "        GLES30.glUniform4f(uMarkerArea, cx, cy, cw, ch);\n"
+              "        GLES30.glActiveTexture(GLES30.GL_TEXTURE0);\n"
+              "        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex);\n"
+              "        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3);\n"
+              "        if (pboFallbackSync || lastGoodId == null) {\n"
+              "            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);\n"
+              "            markerBuf.position(0);\n"
+              "            GLES30.glReadPixels(0, 0, 80, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, markerBuf);\n"
+              "            markerBuf.position(0);\n"
+              "            markerBuf.get(rowBytes);\n"
+              "            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);\n"
+              "            return true;\n"
+              "        }\n"
+              "        boolean readReady = false;\n"
+              "        int readIdx = 1 - pboWriteIdx;\n"
+              "        if (pboFences[readIdx] != 0L) {\n"
+              "            int st = GLES30.glClientWaitSync(pboFences[readIdx], 0, 0L);\n"
+              "            if (st == GLES30.GL_ALREADY_SIGNALED || st == GLES30.GL_CONDITION_SATISFIED) {\n"
+              "                GLES30.glDeleteSync(pboFences[readIdx]);\n"
+              "                pboFences[readIdx] = 0L;\n"
+              "                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[readIdx]);\n"
+              "                Buffer mapped = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, 80 * 4, GLES30.GL_MAP_READ_BIT);\n"
+              "                if (mapped instanceof ByteBuffer) {\n"
+              "                    ByteBuffer bb = (ByteBuffer) mapped;\n"
+              "                    bb.position(0);\n"
+              "                    bb.get(rowBytes);\n"
+              "                    readReady = true;\n"
+              "                } else {\n"
+              "                    pboFallbackSync = true;\n"
+              "                }\n"
+              "                GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER);\n"
+              "                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);\n"
+              "            } else if (st == GLES30.GL_WAIT_FAILED || (now - pboQueuedAt[readIdx]) > 500L) {\n"
+              "                clearPboFences();\n"
+              "                pboFallbackSync = true;\n"
+              "            }\n"
+              "        }\n"
+              "        if (!pboFallbackSync && pboFences[pboWriteIdx] == 0L) {\n"
+              "            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[pboWriteIdx]);\n"
+              "            GLES30.glReadPixels(0, 0, 80, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0);\n"
+              "            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);\n"
+              "            long fence = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);\n"
+              "            if (fence != 0L) {\n"
+              "                pboFences[pboWriteIdx] = fence;\n"
+              "                pboQueuedAt[pboWriteIdx] = now;\n"
+              "                pboWriteIdx = readIdx;\n"
+              "                GLES30.glFlush();\n"
+              "            } else {\n"
+              "                pboFallbackSync = true;\n"
+              "            }\n"
+              "        }\n"
+              "        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);\n"
+              "        return readReady;\n"
+              "    }",
+              "sampleMarkerAsyncPbo")
+
+          s = must_replace(s,
+              "                                  boolean active, int detailMode) {\n"
+              "        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);\n"
+              "        GLES30.glViewport(0, 0, surfW, surfH);\n"
+              "        GLES30.glUseProgram(displayProg);\n"
+              "        GLES30.glUniformMatrix4fv(uDispSt, 1, false, stMatrix, 0);\n"
+              "        GLES30.glUniform2f(uDispSize, surfW, surfH);\n"
+              "        GLES30.glUniform2f(uDispSrcSize, refW, refH);\n"
+              "        GLES30.glUniform4f(uDispArea, cx, cy, cw, ch);\n"
+              "        GLES30.glUniform1f(uDispActive, active ? 1f : 0f);\n"
+              "        boolean preserve = (detailMode != 2);\n"
+              "        float softness = (detailMode == 0) ? 0.40f : (detailMode == 1 ? 0.60f : 0.85f);\n"
+              "        float denoise = (detailMode == 0) ? 0.20f : (detailMode == 1 ? 0.30f : 0.45f);\n"
+              "        GLES30.glUniform1f(uDispPreserve, preserve ? 1f : 0f);\n"
+              "        GLES30.glUniform3f(uDispAdjust, 0f, softness, denoise);",
+              "                                  boolean active, boolean maskRegion, int detailMode, boolean enhanceEnabled) {\n"
+              "        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);\n"
+              "        GLES30.glViewport(0, 0, surfW, surfH);\n"
+              "        GLES30.glUseProgram(displayProg);\n"
+              "        GLES30.glUniformMatrix4fv(uDispSt, 1, false, stMatrix, 0);\n"
+              "        GLES30.glUniform2f(uDispSize, surfW, surfH);\n"
+              "        GLES30.glUniform2f(uDispSrcSize, refW, refH);\n"
+              "        GLES30.glUniform4f(uDispArea, cx, cy, cw, ch);\n"
+              "        GLES30.glUniform1f(uDispActive, active ? 1f : 0f);\n"
+              "        GLES30.glUniform1f(uDispMask, maskRegion ? 1f : 0f);\n"
+              "        boolean preserve = (detailMode != 2);\n"
+              "        float sharpness = enhanceEnabled ? 0.35f : 0f;\n"
+              "        float softness = (detailMode == 0) ? 0.40f : (detailMode == 1 ? 0.60f : 0.90f);\n"
+              "        float denoise = (detailMode == 0) ? 0.20f : (detailMode == 1 ? 0.30f : 0.50f);\n"
+              "        GLES30.glUniform1f(uDispPreserve, preserve ? 1f : 0f);\n"
+              "        GLES30.glUniform3f(uDispAdjust, sharpness, softness, denoise);",
+              "renderSinglePass")
+
+          s = must_replace(s,
+              "        boolean localMode = (sessionKey != null && !sessionKey.isEmpty());\n"
+              "        if (!localMode) {\n",
+              "        boolean localMode = (sessionKey != null && !sessionKey.isEmpty());\n"
+              "        if (!localMode) {\n"
+              "            if (!jsMarkerTried) {\n"
+              "                jsMarkerTried = true;\n"
+              "                XingzhiScriptRuntime.Snapshot snap = XingzhiScriptRuntime.get(null);\n"
+              "                if (snap.jsMarkerReady && snap.readMarkerJs != null) jsMarkerEngine.init(snap.readMarkerJs);\n"
+              "            }\n",
+              "lazy rhino")
+
+          s = must_replace(s,
+              "                if (tables.size() >= 4) {\n"
+              "                    synchronized (tables) {\n"
+              "                        java.util.Iterator<String> it = tables.keySet().iterator();\n"
+              "                        if (it.hasNext()) {\n"
+              "                            it.next();\n"
+              "                            it.remove();\n"
+              "                        }\n"
+              "                    }\n"
+              "                }\n"
+              "                tables.put(out.id, inv);",
+              "                synchronized (tables) {\n"
+              "                    if (tables.size() >= 4) {\n"
+              "                        java.util.Iterator<String> it = tables.keySet().iterator();\n"
+              "                        if (it.hasNext()) { it.next(); it.remove(); }\n"
+              "                    }\n"
+              "                    tables.put(out.id, inv);\n"
+              "                }",
+              "tables sync")
+
+          s = must_replace(s,
+              "    public void release() {\n"
+              "        jsMarkerEngine.release();\n"
+              "        initialized = false;\n"
+              "        pboPrimed = false;\n"
+              "        uploadedTableId = null;\n"
+              "        lastGoodId = null;\n"
+              "        lastGoodAt = 0L;\n"
+              "        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {\n"
+              "            try {\n",
+              "    public void release() {\n"
+              "        jsMarkerEngine.release();\n"
+              "        jsMarkerTried = false;\n"
+              "        initialized = false;\n"
+              "        uploadedTableId = null;\n"
+              "        lastGoodId = null;\n"
+              "        lastGoodAt = 0L;\n"
+              "        hadRestored = false;\n"
+              "        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {\n"
+              "            try {\n"
+              "                if (eglContext != EGL14.EGL_NO_CONTEXT && eglSurface != EGL14.EGL_NO_SURFACE) {\n"
+              "                    EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext);\n"
+              "                    clearPboFences();\n"
+              "                    if (pboIds[0] != 0 || pboIds[1] != 0) { GLES30.glDeleteBuffers(2, pboIds, 0); pboIds[0] = pboIds[1] = 0; }\n"
+              "                    if (fbo != 0) GLES30.glDeleteFramebuffers(1, new int[]{fbo}, 0);\n"
+              "                    GLES30.glDeleteTextures(3, new int[]{oesTex, inverseTex, markerTex}, 0);\n"
+              "                    if (markerProg != 0) GLES30.glDeleteProgram(markerProg);\n"
+              "                    if (displayProg != 0) GLES30.glDeleteProgram(displayProg);\n"
+              "                }\n",
+              "release gl")
+
+          p.write_text(s, encoding="utf-8")
+          print("All v1.0.3 patches applied cleanly.")
+          PY
+          git config user.name "spingday97"
+          git config user.email "spingday97@users.noreply.github.com"
+          git add app/build.gradle app/src/main/java/io/github/spingday97/xingzhizc/XingzhiZeroCopyBridge.java app/src/main/java/io/github/spingday97/xingzhizc/XingzhiZeroCopyRenderer.java
+          git diff --cached --stat
+          if ! git diff --cached --quiet; then
+            git commit -m "v1.0.3: async dual-PBO marker readback, 2.3.0 shader parity, remove dead MediaCodec hook"
+            git push origin main
+          fi
+
+      - name: Trigger build workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run build.yml --ref main
